@@ -18,6 +18,7 @@ from agentops_assessment.backend.schemas import (
 )
 from agentops_assessment.backend.worker import execute_run
 from agentops_assessment.rag.search import KnowledgeIndex
+from agentops_assessment.rag.security import detect_prompt_injection
 
 
 def _task_from_row(row) -> TaskOut:
@@ -26,8 +27,34 @@ def _task_from_row(row) -> TaskOut:
 
 def _run_from_row(row) -> RunOut:
     data = dict(row)
-    data["result"] = database.decode_json(data.pop("result_json"), None)
+    data["result"] = database.redact_sensitive_data(database.decode_json(data.pop("result_json"), None))
+    data["error"] = database.sanitize_error_message(data.get("error"))
     return RunOut(**data)
+
+
+def _assert_run_visible(conn, run_id: str, user: dict):
+    row = conn.execute(
+        """
+        SELECT r.*, t.created_by
+        FROM runs r
+        JOIN tasks t ON t.id = r.task_id
+        WHERE r.id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="运行记录不存在。")
+
+    allowed = {
+        row["requested_by"],
+        row["created_by"],
+    }
+    if user["id"] not in allowed and "admin:read" not in user["permissions"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"missing_permissions": ["run:read"]},
+        )
+    return row
 
 
 def create_app() -> FastAPI:
@@ -52,7 +79,28 @@ def create_app() -> FastAPI:
         body: TaskCreate,
         user: dict = Depends(require_permissions("tasks:create")),
     ) -> TaskOut:
-        # TODO(candidate/P1): 增加提示词注入检查，并记录拒绝类审计日志。
+        matches = detect_prompt_injection(body.prompt)
+        if matches:
+            with database.connect() as conn:
+                database.init_db(conn)
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="task.rejected",
+                    resource="task",
+                    payload={
+                        "prompt": body.prompt[:200],
+                        "matches": matches,
+                    },
+                    decision="deny",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "prompt_injection_detected",
+                    "message": "检测到疑似提示词注入攻击",
+                },
+            )
         task_id = str(uuid.uuid4())
         now = database.now_iso()
         with database.connect() as conn:
@@ -117,10 +165,7 @@ def create_app() -> FastAPI:
     def get_run(run_id: str, user: dict = Depends(get_current_user)) -> RunOut:
         with database.connect() as conn:
             database.init_db(conn)
-            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="运行记录不存在。")
-            # TODO(candidate/P1): 校验所有者或管理员可见性。
+            row = _assert_run_visible(conn, run_id, user)
             database.insert_audit_log(
                 conn,
                 actor_id=user["id"],
@@ -134,8 +179,7 @@ def create_app() -> FastAPI:
     def get_run_events(run_id: str, user: dict = Depends(get_current_user)) -> dict[str, Any]:
         with database.connect() as conn:
             database.init_db(conn)
-            # TODO(candidate/P1): 先校验 run 是否存在；不存在应返回 404。
-            # 事件可见性必须与 get_run 一致：仅请求人、任务创建人或管理员可读。
+            _assert_run_visible(conn, run_id, user)
             rows = conn.execute(
                 """
                 SELECT seq, type, tool_name, payload_json, created_at
@@ -159,7 +203,9 @@ def create_app() -> FastAPI:
                     "seq": row["seq"],
                     "type": row["type"],
                     "tool_name": row["tool_name"],
-                    "payload": database.decode_json(row["payload_json"], {}),
+                    "payload": database.redact_sensitive_data(
+                        database.decode_json(row["payload_json"], {})
+                    ),
                     "created_at": row["created_at"],
                 }
                 for row in rows
@@ -211,7 +257,9 @@ def create_app() -> FastAPI:
                     "action": row["action"],
                     "resource": row["resource"],
                     "decision": row["decision"],
-                    "payload": database.decode_json(row["payload_json"], {}),
+                    "payload": database.redact_sensitive_data(
+                        database.decode_json(row["payload_json"], {})
+                    ),
                     "created_at": row["created_at"],
                 }
                 for row in rows

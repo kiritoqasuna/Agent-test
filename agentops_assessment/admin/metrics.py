@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
+from datetime import datetime
 
 from agentops_assessment.backend import database
 
@@ -20,15 +21,47 @@ def build_dashboard(conn: sqlite3.Connection) -> dict:
     ]
     events = conn.execute("SELECT tool_name FROM run_events WHERE tool_name IS NOT NULL").fetchall()
     tool_counts = Counter(row["tool_name"] for row in events)
+    duration_rows = conn.execute(
+        """
+        SELECT started_at, finished_at
+        FROM runs
+        WHERE started_at IS NOT NULL AND finished_at IS NOT NULL
+        """
+    ).fetchall()
+    durations = [
+        (
+            datetime.fromisoformat(row["finished_at"]) - datetime.fromisoformat(row["started_at"])
+        ).total_seconds()
+        for row in duration_rows
+    ]
+    failure_rows = conn.execute(
+        """
+        SELECT id, task_id, error, finished_at
+        FROM runs
+        WHERE status = 'failed'
+        ORDER BY finished_at DESC, created_at DESC
+        LIMIT 5
+        """
+    ).fetchall()
+    recent_failures = [
+        {
+            "run_id": row["id"],
+            "task_id": row["task_id"],
+            "error": database.sanitize_error_message(row["error"]),
+            "finished_at": row["finished_at"],
+        }
+        for row in failure_rows
+    ]
 
-    # TODO(candidate/P2): 补充平均耗时、最近失败、按工具拆分的成本和队列健康度。
     return {
         "task_count": task_count,
         "run_count": run_count,
         "completed_count": completed_count,
         "failed_count": failed_count,
         "failure_rate": failed_count / run_count if run_count else 0,
+        "average_run_seconds": sum(durations) / len(durations) if durations else 0,
         "token_cost": token_cost,
         "tool_call_counts": dict(tool_counts),
+        "recent_failures": recent_failures,
         "generated_at": database.now_iso(),
     }

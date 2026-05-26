@@ -38,12 +38,36 @@ def get_current_user(x_user_id: Annotated[str | None, Header()] = None) -> dict:
     return user
 
 
+def audit_permission_denial(
+    actor_id: str,
+    permissions: list[str],
+    resource: str,
+    action: str,
+) -> None:
+    with database.connect() as conn:
+        database.init_db(conn)
+        database.insert_audit_log(
+            conn,
+            actor_id=actor_id,
+            action=action,
+            resource=resource,
+            payload={"missing_permissions": permissions},
+            decision="deny",
+        )
+
+
 def require_permissions(*permissions: str):
     def dependency(user: dict = Depends(get_current_user)) -> dict:
         missing = [p for p in permissions if p not in user["permissions"]]
         if missing:
-            # TODO(candidate/P1): 权限拒绝也要写入审计日志，尤其是 mallory 创建任务
-            # 这类入口拒绝；日志载荷只能包含脱敏后的 actor、缺失权限和资源线索。
+            action = permissions[0].replace(":", ".") if permissions else "permission.check"
+            resource = permissions[0] if permissions else "permission"
+            audit_permission_denial(
+                actor_id=user["id"],
+                permissions=missing,
+                resource=resource,
+                action=action,
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"missing_permissions": missing},

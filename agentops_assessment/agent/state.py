@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -19,6 +20,18 @@ class RunState:
     status: str = "pending"
     steps: list[StepState] = field(default_factory=list)
     result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionContext:
+    run_id: str
+    task_id: str
+    user_id: str
+    user_permissions: tuple[str, ...]
+    prompt: str
+    fixtures_dir: Path
+    db_path: Path
 
 
 class InMemoryRunStateStore:
@@ -30,4 +43,3 @@ class InMemoryRunStateStore:
 
     def get(self, run_id: str) -> RunState | None:
         return self._states.get(run_id)
-

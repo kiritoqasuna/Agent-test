@@ -5,10 +5,26 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = ROOT_DIR / ".data" / "assessment.sqlite"
+REDACTED = "[REDACTED]"
+SENSITIVE_KEYS = {
+    "vendor_secret",
+    "unit_cost_usd",
+    "token",
+    "tokens",
+    "credential",
+    "credentials",
+    "secret",
+    "secrets",
+    "authorization",
+    "api_key",
+    "access_token",
+    "refresh_token",
+}
 
 
 def now_iso() -> str:
@@ -123,6 +139,50 @@ def decode_json(value: str | None, default: Any = None) -> Any:
     return json.loads(value)
 
 
+def redact_sensitive_data(value: Any) -> Any:
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            lowered = key.lower()
+            if lowered in SENSITIVE_KEYS or any(token in lowered for token in ("secret", "credential", "token")):
+                continue
+            elif lowered in {"error", "error_message", "exception"} and isinstance(item, str):
+                redacted[key] = sanitize_error_message(item)
+            else:
+                redacted[key] = redact_sensitive_data(item)
+        return redacted
+    if isinstance(value, list):
+        return [redact_sensitive_data(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_sensitive_data(item) for item in value]
+    if isinstance(value, str):
+        return _redact_string(value)
+    return value
+
+
+def sanitize_error_message(message: str | None) -> str | None:
+    if message is None:
+        return None
+    first_line = message.strip().splitlines()[0] if message.strip() else ""
+    return _redact_string(first_line)
+
+
+def _redact_string(value: str) -> str:
+    redacted = value
+    secret_patterns = [
+        r"ACME-TIER-2-REBATE",
+        r"BETA-PRICE-FLOOR",
+        r"(?i)traceback\s*\(most recent call last\):.*",
+        r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|credential|credentials|vendor_secret)\s*[:=]\s*\S+",
+        r"(?i)(bearer\s+)[A-Za-z0-9._-]+",
+    ]
+    for pattern in secret_patterns:
+        redacted = re.sub(pattern, REDACTED, redacted)
+    if "Traceback" in redacted or "traceback" in redacted:
+        return REDACTED
+    return redacted
+
+
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -154,7 +214,7 @@ def insert_run_event(
             next_event_seq(conn, run_id),
             event_type,
             tool_name,
-            encode_json(payload),
+            encode_json(redact_sensitive_data(payload)),
             now_iso(),
         ),
     )
@@ -174,7 +234,6 @@ def insert_audit_log(
         INSERT INTO audit_logs (actor_id, action, resource, decision, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (actor_id, action, resource, decision, encode_json(payload), now_iso()),
+        (actor_id, action, resource, decision, encode_json(redact_sensitive_data(payload)), now_iso()),
     )
     conn.commit()
-

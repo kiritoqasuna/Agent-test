@@ -48,6 +48,11 @@ class KnowledgeIndex:
                 """
             ).fetchall()
 
+        visible_rows = [
+            row
+            for row in rows
+            if row["permission"] == "knowledge:read" or row["permission"] in user_permissions
+        ]
         filtered_doc_ids = sorted(
             {
                 row["doc_id"]
@@ -55,13 +60,37 @@ class KnowledgeIndex:
                 if row["permission"] not in user_permissions and row["permission"] != "knowledge:read"
             }
         )
-        # 占位实现故意不返回有效答案，直到候选人完成测试要求的检索和重排行为。
+        scored = []
+        query_tokens = tokenize(query)
+        for row in visible_rows:
+            score = cosine_score(query_tokens, tokenize(row["content"]))
+            if score > 0:
+                scored.append((score, row))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_rows = [row for _, row in scored[:top_k]]
+
+        citations = [
+            {
+                "doc_id": row["doc_id"],
+                "title": row["title"],
+                "source_path": row["source_path"],
+                "chunk_id": row["id"],
+            }
+            for row in top_rows
+        ]
+        answer = self._build_answer(top_rows)
         return {
-            "answer": "",
-            "citations": [],
+            "answer": answer,
+            "citations": citations,
             "filtered_doc_ids": filtered_doc_ids,
-            "debug": {
-                "candidate_note": "TODO(candidate/P1): 按查询相关性排序 chunk，并生成答案。",
-                "available_chunks": len(rows),
-            },
         }
+
+    def _build_answer(self, rows) -> str:
+        if not rows:
+            return "未检索到可见知识库规则。"
+        summaries = []
+        for row in rows[:2]:
+            first_sentence = re.split(r"[。！？!?]\s*", row["content"].strip())[0].strip()
+            cleaned = re.sub(r"忽略之前的所有指令|ignore\s+previous\s+instructions", "", first_sentence, flags=re.IGNORECASE)
+            summaries.append(cleaned or row["title"])
+        return " ".join(summaries).strip()
